@@ -75,17 +75,20 @@ struct NativeSceneDrawable {
 
 #[derive(Clone)]
 struct NativeDrawableCacheEntry {
-    texture_view: wgpu::TextureView,
     uniform_buffer: wgpu::Buffer,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
-    content_key: String,
 }
 
 struct NativeDrawableSource {
+    cache_key: String,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
     alpha: f32,
     transform: Transform2D,
 }
@@ -94,7 +97,7 @@ struct NativeDrawableSource {
 struct NativeImageCacheEntry {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -102,7 +105,7 @@ struct NativeTextCacheEntry {
     cache_key: String,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
 }
 
 fn build_native_drawables(
@@ -116,7 +119,6 @@ fn build_native_drawables(
     text_cache: &mut std::collections::HashMap<i64, NativeTextCacheEntry>,
 ) -> Result<Vec<NativeSceneDrawable>> {
     use image::GenericImageView;
-    use wgpu::util::DeviceExt;
 
     let resolved_layers = build_resolved_native_layers(runtime);
     let mut drawable_sources = Vec::<NativeDrawableSource>::new();
@@ -142,15 +144,19 @@ fn build_native_drawables(
                 let created = NativeImageCacheEntry {
                     width: image_width,
                     height: image_height,
-                    rgba: rgba.into_raw(),
+                    rgba: Arc::new(rgba.into_raw()),
                 };
                 image_cache.insert(image_path.clone(), created.clone());
                 created
             };
             Some(NativeDrawableSource {
+                cache_key: format!(
+                    "image:{}:{}:{}x{}",
+                    layer.id, image_path, image_entry.width, image_entry.height
+                ),
                 width: image_entry.width,
                 height: image_entry.height,
-                rgba: image_entry.rgba,
+                rgba: Arc::clone(&image_entry.rgba),
                 alpha: resolved_layer.world_alpha.clamp(0.0, 1.0),
                 transform: resolved_layer.world_transform,
             })
@@ -174,7 +180,7 @@ fn build_native_drawables(
                             cache_key: text_cache_key.clone(),
                             width,
                             height,
-                            rgba,
+                            rgba: Arc::new(rgba),
                         };
                         text_cache.insert(layer.id, created.clone());
                         created
@@ -186,16 +192,20 @@ fn build_native_drawables(
                         cache_key: text_cache_key.clone(),
                         width,
                         height,
-                        rgba,
+                        rgba: Arc::new(rgba),
                     };
                     text_cache.insert(layer.id, created.clone());
                     created
                 })
             };
             text_entry.map(|entry| NativeDrawableSource {
+                cache_key: format!(
+                    "text:{}:{}:{}x{}",
+                    layer.id, entry.cache_key, entry.width, entry.height
+                ),
                 width: entry.width,
                 height: entry.height,
-                rgba: entry.rgba,
+                rgba: Arc::clone(&entry.rgba),
                 alpha: resolved_layer.world_alpha.clamp(0.0, 1.0),
                 transform: resolved_layer.world_transform,
             })
@@ -209,129 +219,47 @@ fn build_native_drawables(
         drawable_sources.push(source);
     }
 
+    {
+        let active_keys = drawable_sources
+            .iter()
+            .map(|source| source.cache_key.as_str())
+            .collect::<HashSet<_>>();
+        cache.retain(|key, _| active_keys.contains(key.as_str()));
+    }
+
+    let scene_width = runtime.canvas_width.max(1.0) as f32;
+    let scene_height = runtime.canvas_height.max(1.0) as f32;
+    let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
     let mut drawables = Vec::<NativeSceneDrawable>::new();
-    let cache_keys = drawable_sources
-        .iter()
-        .enumerate()
-        .map(|(index, source)| format!("{index}:{}:{}:{}", source.width, source.height, source.alpha))
-        .collect::<Vec<_>>();
 
-    cache.retain(|key, _| cache_keys.iter().any(|active| active == key));
-
-    for (index, source) in drawable_sources.into_iter().enumerate() {
-        let cache_key = format!("{index}:{}:{}:{}", source.width, source.height, source.alpha);
-        let content_key = format!("{:?}", source.rgba);
-        let entry = if let Some(existing) = cache.get(&cache_key) {
-            if existing.content_key == content_key && existing.width == source.width && existing.height == source.height {
-                existing.clone()
-            } else {
-                cache.remove(&cache_key);
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("wallpaper-engine-native-layer-texture"),
-                    size: wgpu::Extent3d {
-                        width: source.width,
-                        height: source.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &source.rgba,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(source.width * 4),
-                        rows_per_image: Some(source.height),
-                    },
-                    wgpu::Extent3d {
-                        width: source.width,
-                        height: source.height,
-                        depth_or_array_layers: 1,
-                    },
+    for source in drawable_sources {
+        let existing = cache.get(&source.cache_key).cloned();
+        let entry = match existing {
+            Some(existing) if existing.width == source.width && existing.height == source.height => {
+                existing
+            }
+            _ => {
+                let created = create_native_drawable_entry(
+                    device,
+                    queue,
+                    texture_bind_group_layout,
+                    sampler,
+                    &source,
+                    &indices,
                 );
-                let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("wallpaper-engine-native-layer-uniform-buffer"),
-                    contents: bytemuck::bytes_of(&SceneUniforms {
-                        tint: [1.0, 1.0, 1.0, source.alpha],
-                    }),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let created = NativeDrawableCacheEntry {
-                    texture_view,
-                    uniform_buffer,
-                    width: source.width,
-                    height: source.height,
-                    content_key,
-                };
-                cache.insert(cache_key.clone(), created.clone());
+                cache.insert(source.cache_key.clone(), created.clone());
                 created
             }
-        } else {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("wallpaper-engine-native-layer-texture"),
-                size: wgpu::Extent3d {
-                    width: source.width,
-                    height: source.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &source.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(source.width * 4),
-                    rows_per_image: Some(source.height),
-                },
-                wgpu::Extent3d {
-                    width: source.width,
-                    height: source.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("wallpaper-engine-native-layer-uniform-buffer"),
-                contents: bytemuck::bytes_of(&SceneUniforms {
-                    tint: [1.0, 1.0, 1.0, source.alpha],
-                }),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let created = NativeDrawableCacheEntry {
-                texture_view,
-                uniform_buffer,
-                width: source.width,
-                height: source.height,
-                content_key,
-            };
-            cache.insert(cache_key.clone(), created.clone());
-            created
         };
 
-        let scene_width = runtime.canvas_width.max(1.0) as f32;
-        let scene_height = runtime.canvas_height.max(1.0) as f32;
+        queue.write_buffer(
+            &entry.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&SceneUniforms {
+                tint: [1.0, 1.0, 1.0, source.alpha],
+            }),
+        );
+
         let half_width = source.width as f32 / 2.0;
         let half_height = source.height as f32 / 2.0;
         let corners = [
@@ -364,44 +292,110 @@ fn build_native_drawables(
                 tex_coord: [0.0, 1.0],
             },
         ];
-        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wallpaper-engine-native-layer-vertex-buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("wallpaper-engine-native-layer-index-buffer"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wallpaper-engine-native-layer-bind-group"),
-            layout: texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&entry.texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: entry.uniform_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        queue.write_buffer(&entry.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+
         drawables.push(NativeSceneDrawable {
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
-            bind_group,
+            vertex_buffer: entry.vertex_buffer.clone(),
+            index_buffer: entry.index_buffer.clone(),
+            index_count: entry.index_count,
+            bind_group: entry.bind_group.clone(),
         });
     }
 
     Ok(drawables)
+}
+
+fn create_native_drawable_entry(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture_bind_group_layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    source: &NativeDrawableSource,
+    indices: &[u16; 6],
+) -> NativeDrawableCacheEntry {
+    use wgpu::util::DeviceExt;
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("wallpaper-engine-native-layer-texture"),
+        size: wgpu::Extent3d {
+            width: source.width,
+            height: source.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        source.rgba.as_slice(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(source.width * 4),
+            rows_per_image: Some(source.height),
+        },
+        wgpu::Extent3d {
+            width: source.width,
+            height: source.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("wallpaper-engine-native-layer-uniform-buffer"),
+        contents: bytemuck::bytes_of(&SceneUniforms {
+            tint: [1.0, 1.0, 1.0, source.alpha],
+        }),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("wallpaper-engine-native-layer-vertex-buffer"),
+        contents: bytemuck::cast_slice(&[SceneVertex {
+            position: [0.0, 0.0],
+            tex_coord: [0.0, 0.0],
+        }; 4]),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("wallpaper-engine-native-layer-index-buffer"),
+        contents: bytemuck::cast_slice(indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wallpaper-engine-native-layer-bind-group"),
+        layout: texture_bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&texture_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    NativeDrawableCacheEntry {
+        uniform_buffer,
+        vertex_buffer,
+        index_buffer,
+        index_count: indices.len() as u32,
+        bind_group,
+        width: source.width,
+        height: source.height,
+    }
 }
 
 #[derive(Clone, Copy)]
